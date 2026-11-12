@@ -1,0 +1,104 @@
+name: Publish
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - run: npm ci
+
+      # npm's latest version is the baseline and the commit it was published
+      # from (gitHead) is the diff point. A push that touches src/ ships a patch
+      # bump; to ship a minor/major, bump "version" in package.json.
+      - name: Determine version
+        id: version
+        run: |
+          set -euo pipefail
+          name="$(npm pkg get name | tr -d '"')"
+          base_version="$(npm view "$name" version 2>/dev/null || echo 0.0.0)"
+          diff_ref="$(npm view "$name" gitHead 2>/dev/null || true)"
+          git cat-file -e "${diff_ref:-none}^{commit}" 2>/dev/null || diff_ref="$(git rev-list --max-parents=0 HEAD | tail -n1)"
+
+          pkg_version="$(npm pkg get version | tr -d '"')"
+          highest="$(printf '%s\n%s\n' "$pkg_version" "$base_version" | sort -V | tail -n1)"
+
+          if [ "$highest" = "$pkg_version" ] && [ "$pkg_version" != "$base_version" ]; then
+            target_version="$pkg_version"
+            echo "Manual bump in package.json: $base_version -> $target_version"
+          else
+            if [ -z "$(git diff --name-only "$diff_ref"..HEAD -- src/)" ]; then
+              echo "No src/ changes since $diff_ref; nothing to publish."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            IFS='.' read -r major minor patch <<< "$base_version"
+            target_version="$major.$minor.$((patch + 1))"
+            npm pkg set version="$target_version"
+            echo "Auto patch bump: $base_version -> $target_version"
+          fi
+
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "version=$target_version" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.version.outputs.publish == 'true'
+        run: npm run build
+
+      - name: Test
+        if: steps.version.outputs.publish == 'true'
+        run: npm run test:unit
+
+      - name: Package dry run
+        if: steps.version.outputs.publish == 'true'
+        run: npm pack --dry-run
+
+      # Trusted publishing (OIDC, no NPM_TOKEN): needs npm >= 11.5.1 and this
+      # file name, publish.yml, registered as the package's trusted publisher.
+      - name: Update npm
+        if: steps.version.outputs.publish == 'true'
+        run: npm install -g npm@latest
+
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        run: npm publish --provenance --access public
+
+      - name: Changelog, tag and release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          node scripts/generate-changelog-entry.mjs \
+            "$version" "$(git describe --tags --abbrev=0 2>/dev/null || true)" "$(date +%Y-%m-%d)" "$(git rev-parse --short HEAD)" \
+            > /tmp/changelog-entry.md
+          { head -n 3 CHANGELOG.md; echo ""; cat /tmp/changelog-entry.md; echo ""; tail -n +4 CHANGELOG.md; } > /tmp/CHANGELOG.new
+          mv /tmp/CHANGELOG.new CHANGELOG.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "chore(release): update changelog for v$version [skip ci]"
+          git tag "v$version"
+          git push origin HEAD:main
+          git push origin "v$version"
+          gh release create "v$version" --title "v$version" --notes-file /tmp/changelog-entry.md

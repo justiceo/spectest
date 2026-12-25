@@ -315,11 +315,15 @@ That’s where Spectest was born—out of necessity.
 | `testOutput` | Executed test result detail (`summary` or `errors`). Use `errors` to include failed-test server logs and failure reasons in the report. | `summary` |
 | `verbose` | Verbose spectest runner/program output. This is separate from test result detail. | `false` |
 | `userAgent` | Browser User-Agent string to send or one of the predefined [user-agents](https://github.com/justiceo/spectest/blob/main/src/user-agents.ts). | `chrome_windows` |
-| `recording` | HTTP recording mode for outbound Node SUT requests (`off`, `replay`, or `record`) | `off` |
+| `recording` | HTTP recording mode for outbound SUT requests (`off`, `replay`, or `record`) | `off` |
 | `recordingFile` | JSON cassette path used for HTTP recordings | `.spectest/cassette.json` |
 | `missingRecordingBehavior` | Behavior when replay cannot find a cassette entry (`fail`, `record`, or `bypass`) | `fail` |
+| `recordingExhaustedBehavior` | Behavior when a request is repeated more often than it was recorded (`last` or `fail`) | `last` |
 | `recordingExcludeUrls` | URL patterns that always bypass HTTP cassette handling | `[]` |
-| `outboundThrottle` | Rate limit rules capping outbound requests the Node SUT process makes to matching backends | `[]` |
+| `recordingRedact` | What to keep out of the cassette: `{ headers, query, fields, values }` | `{}` (common credential headers are always redacted) |
+| `recordingIgnoreHeaders` | Request headers that take no part in matching; `['*']` ignores them all | `[]` |
+| `recordingMatch` | Function that removes volatile parts from a request before it is matched | none |
+| `outboundThrottle` | Rate limit rules capping outbound requests the SUT process makes to matching backends | `[]` |
 | `openapi` | Path to an OpenAPI 3.0/3.1 document to load directly | none |
 | `openapiServer` | Server URL or index to select when an OpenAPI document has multiple `servers` entries | none |
 | `openapiAuth` | Map of OpenAPI security scheme names to request mutation hooks, or to a named-variant map (`{ valid, expired, ... }`) | `{}` |
@@ -492,14 +496,14 @@ The CLI uses the native fetch API which has proxy support from Node 24+. See htt
 
 ### Recording outbound HTTP calls
 
-Spectest can record and replay outbound HTTP requests made by a Node-based server under test. Spectest still sends real requests to your local API, but the API process is started with a recording preload so its external `fetch`, `http`, `https`, and common library calls can be captured.
+Spectest can record and replay outbound HTTP requests made by a server under test that runs on Node or Bun. Spectest still sends real requests to your local API, but the API process is started with a recording preload so its external `fetch`, `http`, `https`, and common library calls can be captured.
 
 ```js
 // spectest.config.js
 
 export default {
   baseUrl: 'http://localhost:3000',
-  startCmd: 'npm run start',
+  startCmd: 'node server.js',
   runningServer: 'kill',
   recording: 'replay',
   recordingFile: '.spectest/cassette.json',
@@ -532,7 +536,48 @@ npx spectest --recording=replay
 | `record` | Allow the real outbound request and save it to the cassette |
 | `bypass` | Allow the real outbound request without saving it |
 
+Identical requests are saved in the order they were made, and replayed in that order. `recordingExhaustedBehavior` says what happens when a request is made more often than it was recorded: `last` repeats the last reply, `fail` fails the request. Test cases run concurrently, so each test case replays the sequence it recorded itself; a request it did not record is looked up among those of the other cases.
+
+Recording again replaces the saved replies of the requests made in that run, and keeps the rest. Delete the file to start afresh.
+
 `recordingExcludeUrls` always bypasses cassette handling. String entries are canonical URL prefix matches, `RegExp` entries are tested against the canonical URL string, and predicate entries receive `(url, request)`.
+
+#### Keeping secrets out of cassettes
+
+The values of common credential headers (`authorization`, `cookie`, `set-cookie`, `x-api-key` and similar; see `DEFAULT_REDACTED_HEADERS` in `spectest/recordings`) and credentials in URLs are never written to a cassette. Name everything else that is secret with `recordingRedact`:
+
+```js
+export default {
+  recording: 'replay',
+  recordingRedact: {
+    headers: ['x-signature'],                         // added to the default ones
+    query: ['access_token'],                          // also in URLs inside headers and bodies
+    fields: ['password', 'card_number'],              // JSON at any depth, form and multipart fields
+    values: { PAYMENT_KEY: process.env.PAYMENT_KEY }, // wherever it occurs, in either direction
+  },
+};
+```
+
+Names are case-insensitive. `values` is a list of strings, or a map whose names show up in the cassette (`REDACTED_PAYMENT_KEY`); unset values are ignored, and set ones need at least 4 characters. They are also found when URL-encoded, JSON-escaped, base64-encoded (as in `Basic` credentials) or inside a compressed body.
+
+Requests are matched after redaction, and redacted headers take no part in matching, so a cassette recorded with one key replays with another. The server gets the redacted reply on replay. Entries already in a cassette are redacted as well when the file is next written, which a replay by itself does not do: record again after adding a rule.
+
+#### Matching
+
+A request matches an entry with the same method, URL (in any query order), headers and body (in any JSON key order). Leave out headers that change between runs with `recordingIgnoreHeaders`, and anything else with `recordingMatch`. The function gets the redacted request, `{ method, url, headers, body }`, with a JSON body already parsed; change it in place or return another one. It affects matching only, never what is sent or stored.
+
+```js
+export default {
+  recordingIgnoreHeaders: ['user-agent', 'traceparent'],
+  recordingMatch(request) {
+    delete request.body?.idempotencyKey;
+  },
+};
+```
+
+Cassettes hold JSON and text bodies as such, and binary ones as base64, so they can be reviewed and edited by hand. Cassettes from earlier versions are still read.
+
+#### Per-test mode
 
 Per-test `recording` can override only the mode. When it is unset, the test inherits the run-level `recording` mode.
 
@@ -546,9 +591,15 @@ export default [
 ];
 ```
 
-Recording requires Spectest to start the Node server process. If an already-running server is reused, Spectest cannot reliably instrument outbound calls, so `runningServer: 'reuse'` is not compatible with recording.
+#### Requirements
 
-You can also use the framework-agnostic helper in plain Node tests:
+Recording requires Spectest to start the server process, so `runningServer: 'reuse'` is not compatible with it. `startCmd` has to run the server with Node or Bun directly: `node server.js`, `bun server.ts` and `bun run start` work, while `npm run start`, process managers and containers hide the server from Spectest. The run fails when the server does not report back.
+
+Bun's `node:http` client cannot be intercepted. A Bun server has to use `fetch`; calls made through `http.request` or `http.get` are not recorded, and fail the run when they are noticed (named imports, as in `import { request } from 'node:http'`, are not).
+
+#### In other test runners
+
+`useHttpRecordings` records and replays the requests of the current process, in any test runner. It takes the options above:
 
 ```js
 import { useHttpRecordings } from 'spectest/recordings';
@@ -569,6 +620,26 @@ afterAll(async () => {
 });
 ```
 
+If your program has its own HTTP boundary, `recordedFetch` gives it a `fetch` that records and replays, without patching any global. It works in Node and Bun and takes the same options:
+
+```js
+import { recordedFetch } from 'spectest/recordings';
+
+const recorded = await recordedFetch({
+  file: 'test/recordings/payments.json',
+  mode: process.env.RECORD ? 'record' : 'replay',
+  fetch,                                      // sends the real requests; default: the global fetch
+  meta: { startedAt: Date.now(), seed: 42 },  // stored when recording
+  recordingRedact: { values: { PAYMENT_KEY: process.env.PAYMENT_KEY } },
+});
+
+const app = createApp({ fetch: recorded.fetch, now: () => recorded.meta.startedAt });
+// ...
+await recorded.save();
+```
+
+On replay `recorded.meta` is what the cassette holds, so values such as the start time or a random seed are the same as when the requests were recorded. `save()` writes the file when recording, and does nothing on a pure replay.
+
 ### Throttling outbound backend calls
 
 `rps` limits how fast *Spectest* sends requests to your SUT — it has no visibility into what the
@@ -576,7 +647,7 @@ SUT does internally. If an endpoint under test fans out to a rate-limited third 
 domain-registration endpoint that makes several calls to a registrar API per request), running
 tests concurrently can still burst well past that backend's own limit even with `rps` set.
 
-`outboundThrottle` caps outbound requests the Node SUT process itself makes to a matching backend.
+`outboundThrottle` caps outbound requests the SUT process (Node or Bun) itself makes to a matching backend.
 It works the same way as HTTP recording: the SUT process is started with a preload that
 transparently intercepts its outbound `fetch`/`http`/`https`/XHR calls, so no application code
 changes are needed. Matching requests are delayed until a token is available and then sent for
@@ -598,7 +669,7 @@ export default {
 
 Each rule's `match` is tested against the full outbound request URL: a string is a substring test,
 a `RegExp` is tested directly. The first matching rule applies; requests that don't match any rule
-pass through unthrottled. Like recording, this requires Spectest to start the Node server process,
+pass through unthrottled. Like recording, this requires Spectest to start the server process,
 so `runningServer: 'reuse'` is not compatible with `outboundThrottle`.
 
 ### Filtering test cases

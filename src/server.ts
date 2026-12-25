@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
-import type { HttpRecordingCassette, RecordingDecision, SerializedHttpRequest, SerializedHttpResponse } from './recording-cassette';
+import type { HttpRecordingCassette, RecordingDecision, SerializedHttpRequest, SerializedHttpResponse } from './recording-cassette.js';
 import { THROTTLE_CONFIG_ENV_VAR, serializeThrottleRules } from './throttle-config.js';
 import type { OutboundThrottleRule, RunningServerMode } from './types.js';
 
@@ -15,6 +15,21 @@ interface ThrottleServerConfig {
   rules?: OutboundThrottleRule[];
 }
 
+/** How long the server's announcement may trail behind its first health check response. */
+const RECORDING_READY_TIMEOUT_MS = 2000;
+
+/** Node ignores BUN_OPTIONS and Bun ignores NODE_OPTIONS, so a preload goes into both. */
+function preloadEnv(preloadPaths: string[]): Record<string, string> {
+  if (preloadPaths.length === 0) return {};
+  const append = (current: string | undefined, flags: string[]) => [current, ...flags].filter(Boolean).join(' ');
+  const quote = (text: string) => (/\s/.test(text) ? `"${text}"` : text);
+  return {
+    NODE_OPTIONS: append(process.env.NODE_OPTIONS, preloadPaths.map((file) => `--import ${quote(file)}`)),
+    // One token: with "--preload <path>", `bun run <script>` mistakes the path for its script.
+    BUN_OPTIONS: append(process.env.BUN_OPTIONS, preloadPaths.map((file) => quote(`--preload=${file}`))),
+  };
+}
+
 class Server {
   private serverProcess: ReturnType<typeof spawn> | null = null;
   private startedByHelper = false;
@@ -27,6 +42,8 @@ class Server {
   private serverHealthCheckInterval = 250;
   private verbose = false;
   private recording: RecordingServerConfig = { enabled: false };
+  private recordingReady = false;
+  private unrecordedRequests = new Set<string>();
   private throttle: ThrottleServerConfig = { enabled: false };
 
   private debug(message: string, details?: Record<string, unknown>): void {
@@ -82,7 +99,21 @@ class Server {
   }
 
   private handleRecordingMessage(message: any): void {
-    if (!this.recording.enabled || !this.recording.cassette || !this.serverProcess) return;
+    if (!this.recording.enabled || !this.recording.cassette) return;
+
+    if (message?.type === 'spectest:recording:ready') {
+      this.debug('server announced recording support');
+      this.recordingReady = true;
+      return;
+    }
+
+    if (message?.type === 'spectest:recording:unsupported') {
+      const request = message.request as SerializedHttpRequest;
+      if (!this.recording.cassette.covers(request)) return;
+      // Without the query, which may hold secrets.
+      this.unrecordedRequests.add(`${request.method.toUpperCase()} ${request.url.split('?')[0]}`);
+      return;
+    }
 
     if (message?.type === 'spectest:recording:request') {
       const request = message.request as SerializedHttpRequest;
@@ -280,6 +311,24 @@ class Server {
     }
   }
 
+  /**
+   * Without its preload the server's calls go out unseen: a recording would be
+   * empty, and a replay would reach the real services.
+   */
+  private async waitUntilRecording(): Promise<void> {
+    const deadline = Date.now() + RECORDING_READY_TIMEOUT_MS;
+    while (!this.recordingReady && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (this.recordingReady) return;
+    throw this.startupError(
+      `HTTP recording is on, but the server started by "${this.startCommand}" never loaded Spectest's recording preload, ` +
+      'so its outbound calls would be neither recorded nor replayed. Use a start command that runs the server ' +
+      'with Node or Bun directly, such as "node server.js", "bun server.ts" or "bun run start"; "npm run", ' +
+      'process managers and containers hide the server from Spectest.'
+    );
+  }
+
   async start(): Promise<void> {
     this.debug('start requested', {
       serverUrl: this.serverUrl,
@@ -289,11 +338,11 @@ class Server {
     if (await this.isRunning()) {
       if (this.recording.enabled && this.runningServer === 'reuse') {
         this.debug('recording cannot reuse existing server');
-        throw new Error('HTTP recording requires Spectest to start the Node server; runningServer: "reuse" cannot be used with recording enabled');
+        throw new Error('HTTP recording requires Spectest to start the server; runningServer: "reuse" cannot be used with recording enabled');
       }
       if (this.throttle.enabled && this.runningServer === 'reuse') {
         this.debug('outbound throttling cannot reuse existing server');
-        throw new Error('Outbound request throttling requires Spectest to start the Node server; runningServer: "reuse" cannot be used with outboundThrottle configured');
+        throw new Error('Outbound request throttling requires Spectest to start the server; runningServer: "reuse" cannot be used with outboundThrottle configured');
       }
       if (this.runningServer === 'reuse') {
         console.log(`✅ Using existing server at ${this.serverUrl}`);
@@ -314,29 +363,25 @@ class Server {
         console.log('✅ Starting server...');
         this.startedByHelper = true;
         const [cmd, ...args] = this.startCommand.split(' ');
-        const importFlags: string[] = [];
-        if (this.recording.enabled && this.recording.preloadPath) {
-          importFlags.push(`--import ${this.recording.preloadPath}`);
-        }
-        if (this.throttle.enabled && this.throttle.preloadPath) {
-          importFlags.push(`--import ${this.throttle.preloadPath}`);
-        }
-        const nodeOptions = importFlags.length
-          ? [process.env.NODE_OPTIONS, ...importFlags].filter(Boolean).join(' ').trim()
-          : process.env.NODE_OPTIONS;
+        const preloads = preloadEnv(
+          [this.recording, this.throttle]
+            .filter((feature) => feature.enabled && feature.preloadPath)
+            .map((feature) => feature.preloadPath!)
+        );
+        this.recordingReady = false;
         this.debug('spawning server process', {
           command: cmd,
           args,
           recordingEnabled: this.recording.enabled,
           throttleEnabled: this.throttle.enabled,
-          nodeOptions: nodeOptions || null,
+          preloads,
         });
         this.serverProcess = spawn(cmd, args, {
           stdio: this.recording.enabled ? ['ignore', 'pipe', 'pipe', 'ipc'] : 'pipe',
           env: {
             ...process.env,
             PORT: '8080',
-            NODE_OPTIONS: nodeOptions,
+            ...preloads,
             ...(this.throttle.enabled && this.throttle.rules?.length
               ? { [THROTTLE_CONFIG_ENV_VAR]: serializeThrottleRules(this.throttle.rules) }
               : {}),
@@ -366,6 +411,7 @@ class Server {
         (async () => {
           try {
             await this.waitUntilReady(this.serverStartupTimeout, this.serverHealthCheckInterval);
+            if (this.recording.enabled) await this.waitUntilRecording();
             console.log('✅ Server is ready');
             resolve();
           } catch (error: any) {
@@ -393,6 +439,11 @@ class Server {
         startServer();
       }
     });
+  }
+
+  /** Requests the server made in a way that recording cannot see into. */
+  getUnrecordedRequests(): string[] {
+    return [...this.unrecordedRequests];
   }
 
   getLogs() {

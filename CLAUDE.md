@@ -8,7 +8,7 @@ Spectest is a declarative API testing CLI (`npx spectest`). Test suites are `*.s
 
 ## Commands
 
-- Build: `npm run build` (esbuild, non-minified) or `npm run build:prod` (minified). Bundles `src/cli.ts`, `src/helpers.ts`, `src/recordings.ts`, `src/recording-preload.ts` into `dist/` as ESM, `--packages=external`.
+- Build: `npm run build` (esbuild, non-minified) or `npm run build:prod` (minified). Bundles `src/cli.ts`, `src/helpers.ts`, `src/recordings.ts`, `src/recording-preload.ts`, `src/throttle-preload.ts` into `dist/` as ESM, `--packages=external`, then emits the declarations for `spectest/recordings` with `tsc` (`build:types`).
 - Integration/self-test: `npm test` — builds, then runs the built CLI against `https://jsonplaceholder.typicode.com` using the suites under `test/`. This is the project's own dogfood run, not a mocked test suite.
 - Unit tests: `npm run test:unit` — runs `test/*.test.ts` directly with `node --test`, using `test/support/resolve-ts-hooks.mjs` (a `node:module` register hook) to execute TypeScript without a separate compile step.
 - Run a single unit test file: `node --import ./test/support/resolve-ts.mjs --test test/openapi-loader.test.ts`
@@ -48,13 +48,20 @@ Turns spec operations into `TestCase`s without writing files. Key behaviors to k
 
 A test's `response.schema` can be either a Zod schema (`.safeParse`) or a raw JSON Schema / OpenAPI 3.0/3.1 Schema Object — no wrapper needed, `.safeParse` presence is the only discriminator. All non-Zod schemas compile under a single module-scope `Ajv2020` instance. `normalizeOpenApiSchema` strips OpenAPI-only schema keywords (`nullable`, `example`, `discriminator`, etc.), rewrites `nullable: true` into `type: [..., 'null']`/`anyOf`, and converts OpenAPI 3.0's boolean-style `exclusiveMinimum`/`exclusiveMaximum` into 2020-12's numeric form, before handing off to Ajv.
 
-### HTTP recording (`recording-cassette.ts`, `recording-preload.ts`, `recordings.ts`, `server.ts`)
+### HTTP recording (`recording-cassette.ts`, `recording-redact.ts`, `recording-preload.ts`, `recordings.ts`, `server.ts`)
 
-Record/replay only applies to *outbound* calls made by the SUT server process, not to Spectest's own requests to the SUT. It works by starting the server with a `--import` preload (`recording-preload.ts`, via `@mswjs/interceptors`) that intercepts `fetch`/`http`/`https`/common libs and reads/writes a JSON cassette (`recording-cassette.ts`). Because instrumentation requires controlling process startup, recording is incompatible with `runningServer: 'reuse'` — Spectest must be the one spawning the server. `recordings.ts` exports `useHttpRecordings` as a framework-agnostic helper for plain Node test runners (not just Spectest suites) — see `package.json` `exports["./recordings"]`.
+Record/replay only applies to *outbound* calls made by the SUT server process, not to Spectest's own requests to the SUT. It works by starting the server with a preload (`recording-preload.ts`, via `@mswjs/interceptors`) that intercepts `fetch`/`http`/`https`/common libs and asks the CLI process, which holds the JSON cassette (`recording-cassette.ts`), over IPC. Because instrumentation requires controlling process startup, recording is incompatible with `runningServer: 'reuse'` — Spectest must be the one spawning the server. `recordings.ts` exports `useHttpRecordings` (patches the current process, for any test runner) and `recordedFetch` (wraps one `fetch`, patches nothing) — see `package.json` `exports["./recordings"]`; its imports need `.js` specifiers, since they end up in the published declarations.
+
+Things to know before touching this:
+- All three entry points share `HttpRecordingCassette`, so redaction, matching, ordering and the file format belong there and new options in `RecordingBehaviorOptions`.
+- Every request, live or loaded from the file, passes through `prepareRequest`, which redacts it first and then derives its key. Keys are never stored. Redaction must therefore stay idempotent, and nothing may be written that did not go through the `Redactor`.
+- Redaction edits text, not parsed JSON, so numbers beyond double precision survive; a body is stored as `json` only when printing it again keeps every number.
+- `server.ts` passes preloads in both `NODE_OPTIONS` (`--import`) and `BUN_OPTIONS` (`--preload=<path>`, as one token). The preload announces itself (`spectest:recording:ready`) when the process starts to listen, so that wrappers such as `npm run`, which load it too, do not count. No announcement fails the start.
+- Bun's `node:http` client ignores agents and cannot be intercepted; the preload reports such calls and `cli.ts` fails the run.
 
 ### Config resolution (`config.ts`)
 
-Layering order: `default.config.ts` → `spectest.config.js` in `projectRoot` → `--config <file>` → CLI flags (highest precedence). Each enum-like option (`recording`, `runningServer`, `testOutput`, `missingRecordingBehavior`) has both a CLI-parse-time validator and a post-merge `validateConfigured*` assertion, since a value can arrive from either CLI args or a config file. `cfg.projectRoot` anchors relative-path resolution for `recordingFile`, `openapi`, `coverageReportFile`, and `testDir`.
+Layering order: `default.config.ts` → `spectest.config.js` in `projectRoot` → `--config <file>` → CLI flags (highest precedence). Each enum-like option (`recording`, `runningServer`, `testOutput`, `missingRecordingBehavior`, `recordingExhaustedBehavior`) has both a CLI-parse-time validator and a post-merge `validateConfigured*` assertion, since a value can arrive from either CLI args or a config file. `cfg.projectRoot` anchors relative-path resolution for `recordingFile`, `openapi`, `coverageReportFile`, and `testDir`.
 
 ### Batch helpers (`helpers.ts`, exported as `spectest/helpers`)
 

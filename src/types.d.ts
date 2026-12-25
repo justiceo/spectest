@@ -82,6 +82,8 @@ export type TestOutputMode = 'summary' | 'errors';
 export type RunningServerMode = 'reuse' | 'fail' | 'kill';
 export type RecordingMode = 'off' | 'replay' | 'record';
 export type MissingRecordingBehavior = 'fail' | 'record' | 'bypass';
+export type { RecordingExhaustedBehavior, RecordingMatch } from './recording-cassette.js';
+export type { RecordingRedact } from './recording-redact.js';
 export interface SerializedHttpRequest {
   id?: string;
   method: string;
@@ -95,7 +97,7 @@ export type RecordingUrlExclusion =
   | ((url: URL, request: SerializedHttpRequest) => boolean);
 
 /**
- * Caps outbound requests the Node SUT process makes to a matching backend
+ * Caps outbound requests the SUT process makes to a matching backend
  * (e.g. a rate-limited third party like Openprovider) at `rps` requests per
  * second. `match` is tested against the full outbound request URL: a string
  * is a substring match, a RegExp is tested directly. The first matching rule
@@ -168,7 +170,11 @@ export interface SpectestConfig {
   recording?: RecordingMode;
   recordingFile?: string;
   missingRecordingBehavior?: MissingRecordingBehavior;
+  recordingExhaustedBehavior?: RecordingExhaustedBehavior;
   recordingExcludeUrls?: RecordingUrlExclusion[];
+  recordingRedact?: RecordingRedact;
+  recordingIgnoreHeaders?: string[];
+  recordingMatch?: RecordingMatch;
   outboundThrottle?: OutboundThrottleRule[];
   openapi?: string;
   openapiServer?: string | number;

@@ -15,7 +15,7 @@ import { openApiLoaderPlugin } from './plugins/openapi-loader';
 import { coreFilterPlugin } from './plugins/core-filter';
 import { consoleReporterPlugin } from './plugins/console-reporter';
 import { buildCoverageReport, formatCoverageReport } from './coverage-report';
-import { HttpRecordingCassette, type MissingRecordingBehavior, type RecordingMode } from './recording-cassette';
+import { HttpRecordingCassette, type MissingRecordingBehavior, type RecordingMode } from './recording-cassette.js';
 import type { Suite, TestCase, TestResult } from "./types";
 import { runGenerateCommand } from './generate-command';
 
@@ -38,7 +38,11 @@ async function runAllTests(cfg: any) {
         file: cfg.recordingFile,
         mode: cfg.recording,
         missingRecordingBehavior: cfg.missingRecordingBehavior,
+        recordingExhaustedBehavior: cfg.recordingExhaustedBehavior,
         recordingExcludeUrls: cfg.recordingExcludeUrls,
+        recordingRedact: cfg.recordingRedact,
+        recordingIgnoreHeaders: cfg.recordingIgnoreHeaders,
+        recordingMatch: cfg.recordingMatch,
         spectestVersion,
       })
     : null;
@@ -312,7 +316,14 @@ async function runAllTests(cfg: any) {
     }
 
     process.off('SIGINT', sigintHandler);
-    const passed = finalResults.every((r) => r.status !== 'failed');
+    const unrecorded = server.getUnrecordedRequests();
+    if (unrecorded.length > 0) {
+      console.error(
+        '❌ These requests were neither recorded nor replayed, because Bun\'s node:http client cannot be intercepted. ' +
+        `Use fetch, run the server with Node, or list them in recordingExcludeUrls:\n  ${unrecorded.join('\n  ')}`
+      );
+    }
+    const passed = unrecorded.length === 0 && finalResults.every((r) => r.status !== 'failed');
     process.exit(interrupted ? 130 : passed ? 0 : 1);
   }
 

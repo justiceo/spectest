@@ -3,6 +3,7 @@
 src
 src/**
 **/*.ts
+!dist/*.d.ts
 spec
 spec/**
 assets/**

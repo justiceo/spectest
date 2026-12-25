@@ -1,30 +1,45 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import http from 'http';
 import https from 'https';
+import net from 'net';
 import { BatchInterceptor } from '@mswjs/interceptors';
 import { ClientRequestInterceptor } from '@mswjs/interceptors/ClientRequest';
 import { FetchInterceptor } from '@mswjs/interceptors/fetch';
 import { XMLHttpRequestInterceptor } from '@mswjs/interceptors/XMLHttpRequest';
-import type { RecordingContext, SerializedHttpRequest, SerializedHttpResponse } from './recording-cassette';
+import type { RecordingContext, SerializedHttpRequest } from './recording-cassette.js';
+import { requestToSerialized, responseFromSerialized, responseToSerialized } from './recording-http.js';
 
 const storage = new AsyncLocalStorage<RecordingContext>();
 const pending = new Map<string, SerializedHttpRequest>();
 const decisions = new Map<string, (message: any) => void>();
 
-function headerValue(req: http.IncomingMessage, name: string): string | undefined {
-  const value = req.headers[name.toLowerCase()];
-  if (Array.isArray(value)) return value[0];
-  return value;
+let announced = false;
+
+/**
+ * Tells Spectest that this process is the server under test. Wrappers such as
+ * `npm run` load the preload as well, but never listen.
+ */
+function announce(): void {
+  if (announced) return;
+  announced = true;
+  send({ type: 'spectest:recording:ready' });
+}
+
+function contextFromHeaders(header: (name: string) => string | undefined): RecordingContext {
+  return {
+    caseId: header('x-spectest-case-id'),
+    testName: header('x-spectest-test-name'),
+    suiteName: header('x-spectest-suite-name'),
+    mode: header('x-spectest-recording-mode') as RecordingContext['mode'],
+    missingRecordingBehavior: header('x-spectest-missing-recording-behavior') as RecordingContext['missingRecordingBehavior'],
+  };
 }
 
 function contextFromIncoming(req: http.IncomingMessage): RecordingContext {
-  return {
-    caseId: headerValue(req, 'x-spectest-case-id'),
-    testName: headerValue(req, 'x-spectest-test-name'),
-    suiteName: headerValue(req, 'x-spectest-suite-name'),
-    mode: headerValue(req, 'x-spectest-recording-mode') as RecordingContext['mode'],
-    missingRecordingBehavior: headerValue(req, 'x-spectest-missing-recording-behavior') as RecordingContext['missingRecordingBehavior'],
-  };
+  return contextFromHeaders((name) => {
+    const value = req.headers[name];
+    return Array.isArray(value) ? value[0] : value;
+  });
 }
 
 function patchServerEmit(proto: any): void {
@@ -32,6 +47,7 @@ function patchServerEmit(proto: any): void {
   if (originalEmit.__spectestPatched) return;
 
   function patchedEmit(this: http.Server, event: string | symbol, ...args: any[]) {
+    if (event === 'listening') announce();
     if (event === 'request' && args[0]) {
       return storage.run(contextFromIncoming(args[0]), () => originalEmit.call(this, event, ...args));
     }
@@ -41,47 +57,67 @@ function patchServerEmit(proto: any): void {
   proto.emit = patchedEmit;
 }
 
-async function requestToSerialized(request: Request, requestId: string): Promise<SerializedHttpRequest> {
-  const clone = request.clone();
-  const body = ['GET', 'HEAD'].includes(request.method.toUpperCase())
-    ? null
-    : Buffer.from(await clone.arrayBuffer()).toString('base64');
-  return {
-    id: requestId,
-    method: request.method,
-    url: request.url,
-    headers: Array.from(request.headers.entries()),
-    body,
-    context: storage.getStore(),
+/** Covers servers that are not `http.Server`s, such as http2 ones. */
+function patchListen(proto: any): void {
+  const originalListen = proto.listen;
+  proto.listen = function patchedListen(this: net.Server, ...args: any[]) {
+    announce();
+    return originalListen.apply(this, args);
   };
 }
 
-async function responseToSerialized(response: Response): Promise<SerializedHttpResponse> {
-  const clone = response.clone();
-  return {
-    status: response.status,
-    statusText: response.statusText,
-    headers: Array.from(response.headers.entries()),
-    body: Buffer.from(await clone.arrayBuffer()).toString('base64'),
+function patchBunServe(bun: any): void {
+  const originalServe = bun.serve;
+
+  const withContext = (handler: any) => {
+    if (typeof handler !== 'function') return handler;
+    return function patchedHandler(this: any, req: any, ...args: any[]) {
+      const context = contextFromHeaders((name) => req.headers.get(name) ?? undefined);
+      return storage.run(context, () => handler.call(this, req, ...args));
+    };
+  };
+  const withRouteContext = (route: any) => {
+    // Everything else is a static response or an HTML bundle.
+    const byMethod = Object.getPrototypeOf(route ?? 0) === Object.prototype;
+    if (!byMethod) return withContext(route);
+    return Object.fromEntries(Object.entries(route).map(([method, handler]) => [method, withContext(handler)]));
+  };
+
+  bun.serve = (options: any) => {
+    announce();
+    const patched = Object.assign(Object.create(Object.getPrototypeOf(options)), options);
+    if (options.fetch) patched.fetch = withContext(options.fetch);
+    if (options.routes) {
+      patched.routes = Object.fromEntries(
+        Object.entries(options.routes).map(([path, route]) => [path, withRouteContext(route)])
+      );
+    }
+    return originalServe.call(bun, patched);
   };
 }
 
-function responseFromSerialized(response: SerializedHttpResponse): Response {
-  const body = response.status === 204 || response.status === 304
-    ? null
-    : Buffer.from(response.body || '', 'base64');
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: replayHeaders(response.headers),
-  });
-}
-
-function replayHeaders(headers: Array<[string, string]>): Array<[string, string]> {
-  return headers.filter(([name]) => {
-    const normalized = name.toLowerCase();
-    return normalized !== 'content-encoding' && normalized !== 'content-length';
-  });
+/**
+ * Bun's `http.request` ignores the agent the interceptor works through, so these
+ * calls cannot be recorded or replayed. They are reported instead of going unseen.
+ */
+function reportBunHttpCalls(module: any, protocol: string): void {
+  for (const name of ['request', 'get']) {
+    const original = module[name];
+    module[name] = function reportedRequest(this: any, ...args: any[]) {
+      const [target] = args;
+      const isUrl = typeof target === 'string' || target instanceof URL;
+      const options = (isUrl ? args[1] : target) || {};
+      const host = options.hostname || options.host || 'localhost';
+      const url = isUrl
+        ? String(target)
+        : `${options.protocol || protocol}//${host}${options.port ? `:${options.port}` : ''}${options.path || '/'}`;
+      send({
+        type: 'spectest:recording:unsupported',
+        request: { method: options.method || 'GET', url, headers: [], context: storage.getStore() },
+      });
+      return original.apply(this, args);
+    };
+  }
 }
 
 function send(message: any): void {
@@ -92,6 +128,8 @@ function send(message: any): void {
 
 patchServerEmit(http.Server.prototype);
 patchServerEmit(https.Server.prototype);
+patchListen(net.Server.prototype);
+if ((globalThis as any).Bun) patchBunServe((globalThis as any).Bun);
 
 process.on('message', (message: any) => {
   if (!message || message.type !== 'spectest:recording:decision') return;
@@ -111,7 +149,16 @@ const interceptor = new BatchInterceptor({
 });
 
 interceptor.on('request', async ({ request, requestId, controller }) => {
-  const serializedRequest = await requestToSerialized(request, requestId);
+  if (typeof process.send !== 'function') {
+    controller.errorWith(
+      new Error('Spectest cannot record or replay this request: the process making it was not started by Spectest directly')
+    );
+    return;
+  }
+  const serializedRequest = {
+    ...(await requestToSerialized(request, requestId)),
+    context: storage.getStore(),
+  };
   send({ type: 'spectest:recording:request', requestId, request: serializedRequest });
 
   const decision: any = await new Promise((resolve) => {
@@ -144,3 +191,8 @@ interceptor.on('response', async ({ requestId, response }) => {
 });
 
 interceptor.apply();
+
+if ((globalThis as any).Bun) {
+  reportBunHttpCalls(http, 'http:');
+  reportBunHttpCalls(https, 'https:');
+}

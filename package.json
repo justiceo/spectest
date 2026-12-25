@@ -4,8 +4,9 @@
   "description": "Declarative API testing CLI for fast HTTP endpoint and REST API tests",
   "main": "dist/cli.js",
   "scripts": {
-    "build": "npx -y esbuild src/cli.ts src/helpers.ts src/recordings.ts src/recording-preload.ts src/throttle-preload.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outdir=dist --banner:js=\"#!/usr/bin/env node\"",
-    "build:prod": "npx -y esbuild src/cli.ts src/helpers.ts src/recordings.ts src/recording-preload.ts src/throttle-preload.ts --bundle --minify --platform=node --target=node20 --format=esm --packages=external --outdir=dist --banner:js=\"#!/usr/bin/env node\"",
+    "build": "npx -y esbuild src/cli.ts src/helpers.ts src/recordings.ts src/recording-preload.ts src/throttle-preload.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outdir=dist --banner:js=\"#!/usr/bin/env node\" && npm run build:types",
+    "build:prod": "npx -y esbuild src/cli.ts src/helpers.ts src/recordings.ts src/recording-preload.ts src/throttle-preload.ts --bundle --minify --platform=node --target=node20 --format=esm --packages=external --outdir=dist --banner:js=\"#!/usr/bin/env node\" && npm run build:types",
+    "build:types": "tsc src/recordings.ts --declaration --emitDeclarationOnly --target es2022 --module es2022 --moduleResolution node --esModuleInterop --skipLibCheck --outDir dist",
     "test": "npm run build && node dist/cli.js --base-url=https://jsonplaceholder.typicode.com",
     "test:unit": "node --import ./test/support/resolve-ts.mjs --test test/*.test.ts"
   },
@@ -51,7 +52,10 @@
   "exports": {
     ".": "./dist/cli.js",
     "./helpers": "./dist/helpers.js",
-    "./recordings": "./dist/recordings.js"
+    "./recordings": {
+      "types": "./dist/recordings.d.ts",
+      "default": "./dist/recordings.js"
+    }
   },
   "devDependencies": {
     "@types/node": "^20.19.41",

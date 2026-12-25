@@ -1,11 +1,14 @@
 import path from 'path';
 import { existsSync } from 'fs';
 import defaultConfig from './default.config.js';
+import { findRedactProblem, type RecordingRedact } from './recording-redact.js';
 import type {
   MissingRecordingBehavior,
   OpenApiNegativeTestsConfig,
   OpenApiRequestMutator,
   OutboundThrottleRule,
+  RecordingExhaustedBehavior,
+  RecordingMatch,
   RecordingMode,
   RecordingUrlExclusion,
   RunningServerMode,
@@ -38,7 +41,11 @@ export interface CliConfig {
   recording?: RecordingMode;
   recordingFile?: string;
   missingRecordingBehavior?: MissingRecordingBehavior;
+  recordingExhaustedBehavior?: RecordingExhaustedBehavior;
   recordingExcludeUrls?: RecordingUrlExclusion[];
+  recordingRedact?: RecordingRedact;
+  recordingIgnoreHeaders?: string[];
+  recordingMatch?: RecordingMatch;
   outboundThrottle?: OutboundThrottleRule[];
   openapi?: string;
   openapiServer?: string | number;
@@ -83,6 +90,12 @@ function parseMissingRecordingBehavior(value: string | undefined): MissingRecord
   process.exit(1);
 }
 
+function parseRecordingExhaustedBehavior(value: string | undefined): RecordingExhaustedBehavior {
+  if (value === 'last' || value === 'fail') return value;
+  console.error('error: --recording-exhausted-behavior must be "last" or "fail"');
+  process.exit(1);
+}
+
 function parseRunningServer(value: string | undefined): RunningServerMode {
   if (value === 'reuse' || value === 'fail' || value === 'kill') return value;
   console.error('error: --running-server must be "reuse", "fail", or "kill"');
@@ -105,6 +118,31 @@ function validateConfiguredPositiveInt(key: string, value: unknown): asserts val
 function validateConfiguredMissingRecordingBehavior(value: unknown): asserts value is MissingRecordingBehavior {
   if (value === 'fail' || value === 'record' || value === 'bypass') return;
   console.error('error: missingRecordingBehavior must be "fail", "record", or "bypass"');
+  process.exit(1);
+}
+
+function validateConfiguredRecordingExhaustedBehavior(value: unknown): asserts value is RecordingExhaustedBehavior {
+  if (value === 'last' || value === 'fail') return;
+  console.error('error: recordingExhaustedBehavior must be "last" or "fail"');
+  process.exit(1);
+}
+
+function validateConfiguredRecordingRedact(value: unknown): asserts value is RecordingRedact {
+  const problem = findRedactProblem(value);
+  if (!problem) return;
+  console.error(`error: ${problem}`);
+  process.exit(1);
+}
+
+function validateConfiguredRecordingIgnoreHeaders(value: unknown): asserts value is string[] {
+  if (Array.isArray(value) && value.every((name) => typeof name === 'string')) return;
+  console.error('error: recordingIgnoreHeaders must be an array of strings');
+  process.exit(1);
+}
+
+function validateConfiguredRecordingMatch(value: unknown): asserts value is RecordingMatch | undefined {
+  if (value === undefined || typeof value === 'function') return;
+  console.error('error: recordingMatch must be a function');
   process.exit(1);
 }
 
@@ -163,6 +201,7 @@ const HELP_OPTIONS: [string, string][] = [
   ['--recording <mode>', 'HTTP recording mode: off, replay, record (default: off)'],
   ['--recording-file <path>', 'JSON cassette path for HTTP recordings (default: .spectest/cassette.json)'],
   ['--missing-recording-behavior <mode>', "Behavior when replay can't find a cassette entry: fail, record, bypass (default: fail)"],
+  ['--recording-exhausted-behavior <mode>', 'Behavior when a request is repeated more often than it was recorded: last, fail (default: last)'],
   ['--openapi <path>', 'Path to an OpenAPI 3.0/3.1 document to load directly'],
   ['--openapi-server <url|index>', 'Server URL or index to select from an OpenAPI document'],
   ['--coverage-report', 'Print a per-operation OpenAPI contract coverage report after the run'],
@@ -291,6 +330,9 @@ function parseArgs(argv: string[]): CliConfig {
         case 'missing-recording-behavior':
           raw.missingRecordingBehavior = parseMissingRecordingBehavior(value);
           break;
+        case 'recording-exhausted-behavior':
+          raw.recordingExhaustedBehavior = parseRecordingExhaustedBehavior(value);
+          break;
         case 'openapi':
           raw.openapi = value;
           break;
@@ -363,12 +405,19 @@ export async function loadConfigFromCliOpts(cliOpts: CliConfig): Promise<CliConf
   cfg.recording = (cfg.recording as any) || 'off';
   cfg.recordingFile = cfg.recordingFile || '.spectest/cassette.json';
   cfg.missingRecordingBehavior = (cfg.missingRecordingBehavior as any) || 'fail';
+  cfg.recordingExhaustedBehavior = (cfg.recordingExhaustedBehavior as any) || 'last';
   cfg.recordingExcludeUrls = cfg.recordingExcludeUrls || [];
+  cfg.recordingRedact = cfg.recordingRedact || {};
+  cfg.recordingIgnoreHeaders = cfg.recordingIgnoreHeaders || [];
   cfg.outboundThrottle = cfg.outboundThrottle || [];
   validateConfiguredTestOutput(cfg.testOutput);
   validateConfiguredRecording(cfg.recording);
   validateConfiguredMissingRecordingBehavior(cfg.missingRecordingBehavior);
+  validateConfiguredRecordingExhaustedBehavior(cfg.recordingExhaustedBehavior);
   validateConfiguredRecordingExcludeUrls(cfg.recordingExcludeUrls);
+  validateConfiguredRecordingRedact(cfg.recordingRedact);
+  validateConfiguredRecordingIgnoreHeaders(cfg.recordingIgnoreHeaders);
+  validateConfiguredRecordingMatch(cfg.recordingMatch);
   validateConfiguredOutboundThrottle(cfg.outboundThrottle);
   validateConfiguredPositiveInt('serverStartupTimeout', cfg.serverStartupTimeout);
   validateConfiguredPositiveInt('serverHealthCheckInterval', cfg.serverHealthCheckInterval);

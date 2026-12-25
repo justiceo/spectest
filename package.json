@@ -1,6 +1,6 @@
 {
   "name": "spectest",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "description": "Declarative API testing CLI for fast HTTP endpoint and REST API tests",
   "main": "dist/cli.js",
   "scripts": {

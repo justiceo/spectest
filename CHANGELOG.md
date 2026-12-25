@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file, dates are the date of the version-bump commit.
 
+## [3.2.2] — 2026-12-25 (commit `4d9ce1d`)
+
+### Added
+- redact secrets, replay in order, and record Bun servers
+
+### Fixed
+- do not fail the run for what depends on a step skipped on purpose
+- fail the run when a step could not run
+- run only the suite file that is named
+
+### Other
+- keep test logs off stdout so they cannot corrupt the runner's results
+- bump to v3.2.2
+- bump to v3.2.1
+- bump to v3.2.0
+- replace release workflow with npm trusted publishing
+
+
 ## [3.1.0] — 2026-07-11 (commit `351c6b6`)
 
 ### Added

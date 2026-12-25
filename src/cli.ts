@@ -289,6 +289,11 @@ async function runAllTests(cfg: any) {
     rateLimiter.stop();
 
     const explicitlySkipped = tests.filter((t) => t.skip && !executedTests.has(t));
+    // What depends on a step skipped on purpose is skipped on purpose too.
+    const skippedOnPurpose = new Set<TestCase>(explicitlySkipped);
+    for (const test of skippedOnPurpose) {
+      ((test as any).dependents ?? []).forEach((dependent: TestCase) => skippedOnPurpose.add(dependent));
+    }
     const skipResults = [
       ...explicitlySkipped.map((test) => createSkippedResult(test, 'skipped')),
       ...Array.from(runtimeSkipped)
@@ -317,8 +322,8 @@ async function runAllTests(cfg: any) {
       );
     }
     // A step that could not run proves nothing, so it fails the run as well.
-    const passed =
-      unrecorded.length === 0 && finalResults.every((r) => r.status !== 'failed' && r.status !== 'failed-precondition');
+    const couldNotRun = [...runtimeSkipped].filter((test) => !executedTests.has(test) && !skippedOnPurpose.has(test));
+    const passed = unrecorded.length === 0 && couldNotRun.length === 0 && finalResults.every((r) => r.status !== 'failed');
     process.exit(interrupted ? 130 : passed ? 0 : 1);
   }
 

@@ -32,8 +32,9 @@ async function exitCodeOf(t: TestContext, steps: object[]): Promise<number> {
 
 const step = (operationId: string, rest = {}) => ({ name: operationId, operationId, endpoint: '/', ...rest });
 
-test('a run passes when every step passed or was skipped on purpose', async (t) => {
-  assert.equal(await exitCodeOf(t, [step('a'), step('b', { dependsOn: ['a'] }), step('c', { skip: true })]), 0);
+test('a run passes when every step passed or was skipped on purpose, and what depends on it', async (t) => {
+  const skipped = [step('c', { skip: true }), step('d', { dependsOn: ['c'] }), step('e', { dependsOn: ['d'] })];
+  assert.equal(await exitCodeOf(t, [step('a'), step('b', { dependsOn: ['a'] }), ...skipped]), 0);
 });
 
 test('a run fails when a step could not run, though none failed', async (t) => {

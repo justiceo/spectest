@@ -7,3 +7,4 @@
 *.tsbuildinfo
 todo*
 */*/.spectest/*
+.vscode/settings.json

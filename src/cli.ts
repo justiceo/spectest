@@ -316,7 +316,9 @@ async function runAllTests(cfg: any) {
         `Use fetch, run the server with Node, or list them in recordingExcludeUrls:\n  ${unrecorded.join('\n  ')}`
       );
     }
-    const passed = unrecorded.length === 0 && finalResults.every((r) => r.status !== 'failed');
+    // A step that could not run proves nothing, so it fails the run as well.
+    const passed =
+      unrecorded.length === 0 && finalResults.every((r) => r.status !== 'failed' && r.status !== 'failed-precondition');
     process.exit(interrupted ? 130 : passed ? 0 : 1);
   }
 

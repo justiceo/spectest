@@ -1,5 +1,5 @@
-import { existsSync, realpathSync } from 'fs';
-import { readFile, readdir, writeFile } from 'fs/promises';
+import { realpathSync } from 'fs';
+import { readFile, writeFile } from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -7,6 +7,7 @@ import { HttpClient } from './http-client';
 import { normalizeOpenApiSchema, validateAgainstSchema } from './openapi-schema-validate';
 import { loadConfig } from './config';
 import Server from './server';
+import { findSuites } from './find-suites';
 import RateLimiter from './rate-limiter';
 import { resolveUserAgent } from './user-agents';
 import { PluginHost } from './plugin-host';
@@ -91,15 +92,7 @@ async function runAllTests(cfg: any) {
 
   const rateLimiter = new RateLimiter(cfg.rps || Infinity);
 
-  const testDir = path.resolve(cfg.projectRoot || process.cwd(), cfg.testDir || './test');
-  const pattern = new RegExp(cfg.filePattern || '\\.(suite|spectest)\\.');
-  const entries = existsSync(testDir)
-    ? await readdir(testDir, { recursive: true, withFileTypes: true })
-    : [];
-  const suitePaths = entries
-    .filter((entry) => entry.isFile() && pattern.test(path.join(entry.parentPath, entry.name)))
-    .map((entry) => path.join(entry.parentPath, entry.name))
-    .sort();
+  const suitePaths = await findSuites(cfg);
   console.log("[spectest] Found " + suitePaths.length + " matching test files");
 
   let suites: Suite[] = [];
@@ -107,7 +100,7 @@ async function runAllTests(cfg: any) {
     const loaded = await host.loadSuites(p);
     suites.push(...loaded);
   }
-  if (cfg.openapi) {
+  if (cfg.openapi && !cfg.suiteFile) {
     const loaded = await host.loadSuites(cfg.openapi, { source: 'openapi' });
     suites.push(...loaded);
   }
